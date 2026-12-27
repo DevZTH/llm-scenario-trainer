@@ -1,122 +1,119 @@
+# Agent architecture
 
-![Схема архитектуры агента](<agent architech.svg>)
+**English** · [Русский](<ru_docs/agent architech.md>)
 
-На схеме сплошные линии и блоки означают реализованную часть проекта. Пунктиром обозначена целевая архитектура, необходимая для надёжной работы с десятками персон и сценариев. Красные подписи отмечают разрывы текущей реализации.
+![Agent architecture diagram](<agent architech.svg>)
 
-## 1. Как работает аватар клиента
+Solid lines and boxes show what the project implements today. Dashed outlines and lines show the proposed architecture for supporting dozens of personas and scenarios reliably. Red labels mark gaps in the current implementation.
 
-Аватар — не отдельный сервис и не жёсткая конечная автоматика. Сейчас это LLM-агент, которому на каждом ходе передают профиль клиента, релевантную историю диалога и новую реплику Relationship Manager (RM).
+## 1. How the client avatar works
 
-### Один ход диалога
+The client avatar is an LLM agent. On each turn, it receives the client profile, relevant conversation history, and the Relationship Manager’s (RM’s) latest message.
 
-1. RM отправляет `message`; если `scenario_id` отсутствует, создаётся новый сценарий.
-2. `AgentService` извлекает из SQLite последнее окно истории и, в режиме `sqlite_vec`, несколько семантически близких ранних реплик той же сессии.
-3. Собирается prompt: `customer.md` + найденный контекст + история + новая реплика RM.
-4. Через `ChatOpenAI` вызывается выбранная OpenAI-совместимая модель.
-5. Модель должна вернуть `AgentResponseData`: видимую реплику `reply`, скрытое намерение (`intetions` — текущее имя поля в runtime-контракте), `state`, `trust`, `purchase_probability` и `done`.
-6. Pydantic проверяет типы и границы числовых полей. Затем вопрос RM и полный JSON-ответ клиента сохраняются в SQLite.
-7. Frontend показывает только `reply`; API при этом возвращает и служебный сигнал. После `done: true` UI автоматически запрашивает отчёт супервайзера.
+### A single turn
 
-### Важное ограничение: state machine пока нет
+1. The RM sends a `message`. If `scenario_id` is omitted, the service creates a new scenario.
+2. `AgentService` retrieves the most recent window of conversation history from SQLite. In `sqlite_vec` mode, it also retrieves semantically similar earlier messages from the same session.
+3. The service assembles the prompt from `customer.md`, the retrieved context, the conversation history, and the RM’s latest message.
+4. `ChatOpenAI` calls the configured OpenAI-compatible model.
+5. The model returns an `AgentResponseData` object with the visible `reply`, the hidden intent stored in `intetions` (the current runtime field name), and the `state`, `trust`, `purchase_probability`, and `done` fields.
+6. Pydantic checks field types and numeric bounds. The service then stores the RM’s message and the client’s full JSON response in SQLite.
+7. The frontend displays `reply`, and the API also returns the internal signal. When `done` becomes `true`, the UI automatically requests a supervisor report.
 
-Поля `state`, `trust`, `purchase_probability` и `done` генерирует сама LLM. Код проверяет их допустимый формат, но не проверяет допустимые переходы и не использует эти значения как источник истины для следующего хода. Поэтому это полезный сигнал симуляции, а не детерминированная модель состояния клиента.
+### Current limits on state tracking
 
-Чтобы ввести управляемую state machine, нужно отдельно определить состояния, разрешённые переходы и правила их проверки; результат LLM должен предлагать переход, а код — принимать или отклонять его. Это целевое развитие, а не текущая функциональность.
+The LLM generates `state`, `trust`, `purchase_probability`, and `done`. The code checks the format of these fields. They provide feedback within the simulation, and each turn leaves their values up to the model.
 
-## 2. Персоны и сценарии как управляемые артефакты
+A deterministic state machine would define permitted states and transitions. The LLM would propose transitions, and the code would decide which ones to apply.
 
-### В текущей реализации `backend/agent/customer.md` одновременно содержит:
+## 2. Managing personas and scenarios
 
-- факты персоны: опыт, капитал, текущий брокер, предпочтения;
-- голос и поведение клиента;
-- возражения и скрытые потребности;
-- траекторию конкретного сценария продажи.
+The current implementation keeps four kinds of information in `backend/agent/customer.md`.
 
-### Как создавать и изменять артефакты без рассинхронизации
+- Persona facts, including experience, capital, current broker, and preferences
+- The client’s voice and behavior
+- Objections and unstated needs
+- The progression of a specific sales scenario
 
-1. Владелец домена создаёт новую персону или сценарий в статусе `draft`. У каждого артефакта есть ID, версия, владелец и краткое обоснование изменений.
-2. Автоматическая проверка валидирует схему, ссылки, уникальность ID, совместимость версий и полноту обязательных полей.
-3. Изменение проходит review специалиста по продажам и compliance. Для существенных изменений добавляется или корректируется тестовый кейс.
-4. На фиксированном наборе данных запускается evaluation; результат сравнивается с baseline. Только затем bundle получает статус `approved` и может попасть в production.
-5. При старте сессии runtime-resolver выбирает bundle и сохраняет его точные ID и версии в сценарии и trace. До конца сессии bundle не меняется.
-6. Новая версия публикуется как новая, а не редактирует старую. Это даёт воспроизводимость старых диалогов, changelog и быстрый rollback.
+### Proposed workflow for creating and updating artifacts
 
-Такой подход устраняет копирование фактов между prompt, runtime и тестами: тест ссылается на тот же versioned bundle, а не содержит собственную версию персоны.
+1. A domain owner creates a persona or scenario in `draft` status. Each artifact has an ID, a version, an owner, and a short explanation of the change.
+2. Automated checks validate the schema, references, ID uniqueness, version compatibility, and required fields.
+3. Sales and compliance specialists review the change. Significant changes require a new or updated test case.
+4. An evaluation runs on a fixed dataset and compares the results with the baseline. The bundle must pass this check before it can be marked `approved` and deployed to production.
+5. At the start of a session, the runtime resolver selects a bundle and records its exact artifact IDs and versions in the scenario and its trace. The session uses that bundle until it ends.
+6. Each release publishes a new immutable version. This makes previous conversations reproducible, keeps a change history, and makes rollback quick.
 
-## 3. Откуда берётся оценка и почему ей можно доверять
+Prompts, runtime, and tests can all reference the same versioned bundle as the source for persona and scenario facts.
 
-В проекте есть три разных вида «оценки». Их нельзя смешивать.
+## 3. What the scores measure
 
-| Вид | Источник | Для чего пригоден | Чего не доказывает |
+| Type | Source | Intended use | Limits |
 | --- | --- | --- | --- |
-| Сигнал клиента | `state`, `trust`, `purchase_probability`, `done` из клиентской LLM | Обратная связь внутри симуляции | Независимое качество RM |
-| Отчёт супервайзера | LLM по полному диалогу, `supervisor.md` и контракту | Коучинг: общий балл, разбор реплик, рекомендации | Объективную истину о качестве продажи |
-| Offline-evaluation | Детерминированные проверки и LLM-judge на версиях датасетов | Сравнение моделей, prompt и конфигураций | Качество каждого реального разговора |
+| Client signal | `state`, `trust`, `purchase_probability`, and `done` from the client LLM | Feedback within the simulation | The model playing the client generates the signal. |
+| Supervisor report | An LLM using the complete visible conversation, `supervisor.md`, and the report contract | Coaching through an overall score, message-level feedback, and recommendations | The score reflects the model’s judgment. |
+| Offline evaluation | Deterministic checks and LLM judges applied to versioned datasets | Comparing models, prompts, and configurations | Results apply to the conversations covered by the datasets. |
 
-### Как формируется отчёт супервайзера
+### How the supervisor report is generated
 
-По запросу `POST /api/v1/scenarios/{id}/analysis` сервис берёт **всю видимую историю** конкретного сценария, а не только окно памяти. В prompt входят:
+When the service receives `POST /api/v1/scenarios/{id}/analysis`, it loads the **entire visible conversation** for that scenario. The prompt includes the following inputs.
 
-- правила sales-coaching из `backend/agent/supervisor.md`;
-- профиль клиента из `backend/agent/customer.md`;
-- машиночитаемый контракт отчёта;
-- пронумерованная последовательность реплик RM и клиента.
+- The sales coaching rules from `backend/agent/supervisor.md`
+- The client profile from `backend/agent/customer.md`
+- The machine-readable report contract
+- The numbered sequence of RM and client messages
 
-Та же LLM возвращает `SupervisorAnalysisData`: общий балл 0–100, итоговый комментарий, оценку или сигнал 0–10 для каждой реплики и приоритетные рекомендации. Код проверяет, что разобрана каждая реплика, сохранены порядок и говорящий, а человекочитаемый текст написан по-русски. При нарушении этих условий выполняется один повтор с усиленным контрактом.
+The same LLM returns `SupervisorAnalysisData` with an overall score from 0 to 100, a summary assessment, a score or signal from 0 to 10 for each message, and prioritized recommendations. The code checks that the report covers every message in the original order, attributes each message to the correct speaker, and uses Russian for human-readable text. A failed check triggers one retry with a stricter contract.
 
-Это сильная проверка **формы**, но не смысла. Оценка не является независимой: клиент и супервайзер используют один и тот же настроенный app-model, а обоснованность балла, полнота rubric и фактологическая корректность автоматически не верифицируются. Поэтому сейчас её правильно использовать как coaching-сигнал, а не как KPI, рейтинг сотрудников или основание для кадрового решения.
+The client avatar and the supervisor share the configured application model. Automated checks cover report structure and language. Score justification, rubric coverage, and factual accuracy still require human review. The current report is suitable for coaching. Using it for KPIs, employee rankings, or personnel decisions would require independent validation.
 
-### Что должно стать основанием для доверия
+### What would make evaluations more reliable
 
-Чтобы сделать оценку контролируемой, нужны следующие условия:
+- A representative, expert-labeled reference set of conversations for each scenario type
+- Calibration against independent expert ratings, including review of disagreements, false positives, and false negatives
+- An independent judge model or two blinded human reviewers for a held-out sample
+- Documented quality thresholds and a process for reviewing disagreements
+- Separate criteria for coaching and management reporting
 
-- репрезентативный, размеченный экспертами golden set диалогов по каждому типу сценария;
-- калибровка LLM-judge против независимых оценок экспертов: расхождения, ложноположительные и ложноотрицательные решения;
-- независимый judge-модель или слепая двойная человеческая проверка для контрольной выборки;
-- зафиксированные пороги качества и процесс разбора расхождений;
-- разделение режима coaching и режима управленческой отчётности.
+A reproducible evaluation process records agreement with experts, tracks changes, and ties each recommendation to specific messages in the conversation.
 
-Доверять стоит не одному числу, а воспроизводимому процессу: измеренному согласию с экспертами, истории изменений и возможности объяснить конкретную рекомендацию через реплики диалога.
+## 4. Testing the system and catching regressions
 
-## 4. Как проверять работу системы и ловить регрессии
+### Current checks
 
-### Реализованные контуры
+1. **Contract tests.** `pytest -q tests` checks the API, SQLite storage, Pydantic schemas, structural errors, rules, and supervisor retry logic. These tests run offline and are deterministic.
+2. **Offline evaluation.** `evals/` contains five datasets and 30 cases covering basic dialogues, objections, aggressive sales tactics, long conversations, and consistency. Deterministic evaluators check structure, field constraints, `done`, breaks in role, and prompt leakage. LLM judges assess persona adherence, realism, consistency of intentions, and conversation progression.
+3. **Repeated runs and comparisons.** `python -m evals.cli run --dataset all --runs N` collects pass rates, means, minima, maxima, and variability. `python -m evals.cli compare <baseline> <candidate>` detects regressions in quality, latency, token usage, and cost.
+4. **Production observability.** With Langfuse configured, each client turn is linked by `scenario_id`. Traces record the agent, retrieval, and generation. Common patterns for personal data and credentials are masked before export.
 
-1. **Contract tests.** `pytest -q tests` проверяет API, SQLite-хранилище, Pydantic-схемы, ошибки структуры, правила и логику повтора отчёта супервайзера. Эти тесты офлайн и детерминированы.
-2. **Offline-evaluation.** В `evals/` есть пять наборов данных и 30 кейсов: базовые диалоги, возражения, агрессивные продажи, длинные разговоры и консистентность. Детерминированные evaluators проверяют структуру, ограничения полей, `done`, role break и утечки prompt. LLM-judges оценивают соблюдение персоны, реалистичность, согласованность intentions и траекторию диалога.
-3. **Повторные прогоны и сравнение.** `python -m evals.cli run --dataset all --runs N` собирает pass rate, средние, минимум, максимум и разброс. `python -m evals.cli compare <baseline> <candidate>` выявляет регрессии качества, задержки, токенов и стоимости.
-4. **Production observability.** При настроенном Langfuse каждый клиентский turn связан по `scenario_id`; сохраняются агент, retriever и generation. Перед экспортом маскируются распространённые PII и credential-пары.
+### Limits of the current checks
 
-### Ограничения текущей проверки
+- Offline evaluation runs in a separate harness from `AgentService`. Its results measure avatar behavior in that harness. Full runtime coverage would require integration with the production pipeline.
+- The runtime contract uses `intetions`, while the evaluation contract uses `intentions`. Multiple artifacts would benefit from a shared, versioned schema with one field name.
+- Evaluation results record model, prompt, and dataset versions. Version compatibility requires a manual check before comparing runs.
+- Running tests and evaluations on pull requests and enforcing release thresholds are planned CI features.
 
-- Offline-evaluation намеренно изолирован от `AgentService`: он проверяет поведение клиента через отдельный harness, но не доказывает полное совпадение с runtime-пайплайном.
-- Runtime-контракт использует поле `intetions`, а evaluation-контракт — `intentions`. Это нужно унифицировать в общем версионируемом пакете схем до появления нескольких артефактов.
-- Версии model, prompt и dataset записываются в результаты eval, но их совместимость не проверяется автоматически при сравнении.
-- Нет CI workflow, который запускал бы tests и evals на pull request и блокировал promotion при превышении согласованных порогов.
+### Proposed release checks
 
-### Целевой release gate
-
-Для каждого изменения кода, prompt, персоны, сценария, rubric, модели или настроек нужен один путь:
+Use one release process for changes to code, prompts, personas, scenarios, rubrics, models, or settings.
 
 ```text
-Изменение → contract tests → eval против baseline → review → CI gate →
-immutable release bundle → production monitoring → feedback в dataset → следующая версия
+Change → contract tests → evaluation against baseline → review → CI gate →
+immutable release bundle → production monitoring → dataset feedback → next version
 ```
 
-Минимальные правила gate:
+- Block releases with critical structural or compliance failures.
+- Block a release or require explicit approval when pass rates or judge scores regress beyond an approved threshold.
+- Compare baselines and candidates with compatible dataset, rubric, prompt, and model versions.
+- After release, make the bundle ID, trace, changelog, and rollback to the previous version available.
+- Turn production incidents and expert feedback into reviewed test cases before the next release.
 
-- любой критический структурный или compliance-fail блокирует выпуск;
-- regression в pass rate или judge-score выше утверждённого порога блокирует выпуск либо требует явного approval;
-- baseline и candidate должны использовать совместимые версии датасета, rubric, prompt и модели;
-- после выпуска должны быть доступны bundle ID, trace, changelog и rollback на предыдущую версию;
-- реальные инциденты и экспертские замечания превращаются в reviewed test cases до следующего релиза.
+LLM behavior is stochastic. Versioned contracts, expert-calibrated evaluations, CI checks, observability, and quick rollback help manage that variability.
 
-У стохастической LLM не бывает абсолютной гарантии правильности. Практическую гарантию дают контракты, версии, экспертно откалиброванные evals, CI-gate, наблюдаемость и быстрый rollback.
+## 5. Where to find the implementation
 
-## 5. Где смотреть реализацию
-
-- [Диаграмма](<agent architech.svg>) — полный поток и граница текущей/целевой архитектуры.
-- [Оркестрация агента](backend/app/agent_service.py) — сборка context, вызов LLM и сохранение turn.
-- [Профиль клиента](backend/agent/customer.md) и [правила супервайзера](backend/agent/supervisor.md) — текущие prompt-артефакты.
-- [Анализ супервайзера](backend/app/supervisor_analysis.py) и [его контракт](backend/app/supervisor_contract.py) — источник coaching-отчёта.
-- [Evaluation framework](evals/README.md) — датасеты, evaluators, запуски и сравнение результатов.
+- [Diagram](<agent architech.svg>) shows the full flow, including implemented and proposed components.
+- [Agent orchestration](backend/app/agent_service.py) assembles context, calls the LLM, and stores each turn.
+- [Client profile](backend/agent/customer.md) and [supervisor rules](backend/agent/supervisor.md) contain the current prompts.
+- [Supervisor analysis](backend/app/supervisor_analysis.py) generates the coaching report according to the [report contract](backend/app/supervisor_contract.py).
+- [Evaluation framework](evals/README.md) covers datasets, evaluators, runs, and comparisons.
